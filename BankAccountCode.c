@@ -1,343 +1,150 @@
+/* Local classroom simulation. No real identity, funds, network, or persistence. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include <errno.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#include <conio.h>
-#else
-#include <unistd.h>
-#include <termios.h>
-#endif
+#define MAX_ACCOUNTS 64
+#define NAME_SIZE 50
+#define PASS_SIZE 129
+#define MAX_CENTS INT64_C(1000000000)
+#define START_CENTS INT64_C(100000)
+#define ITERATIONS 600000
 
-void checkbalance(char*);
-void transfermoney(void);
-void display(char*);
-void login(void);
-void account(void);
-void accountcreated(void);
-void logout(void);
+typedef struct {
+    char name[NAME_SIZE];
+    unsigned char salt[16];
+    unsigned char hash[32];
+    int64_t balance;
+} Account;
 
-struct pass {
-    char username[50];
-    int date, month, year;
-    char pnumber[15];
-    char dlnum[20]; // Changed from adharnum to dlnum
-    char fname[20];
-    char lname[20];
-    char fathname[20];
-    char mothname[20];
-    char address[50];
-    char typeaccount[20];
-};
+static Account accounts[MAX_ACCOUNTS];
+static size_t count;
 
-struct money {
-    char usernameto[50];
-    char userpersonfrom[50];
-    long int money1;
-};
-
-struct userpass {
-    char password[50];
-};
-
-int main() {
-    int choice;
-
-    printf("WELCOME TO AMARTYA'S BANK PVT LTD. INTERNET BANKING SYSTEM\n\n");
-    printf("******************************************************************************\n");
-    printf("1.... CREATE A BANK ACCOUNT\n");
-    printf("2.... ALREADY A USER? SIGN IN\n");
-    printf("3.... EXIT\n\n");
-
-    printf("ENTER YOUR CHOICE: ");
-    scanf("%d", &choice);
-
-    switch (choice) {
-        case 1:
-            printf("\n\n USERNAME 50 CHARACTERS MAX!!");
-            printf("\n\n PASSWORD 50 CHARACTERS MAX!!");
-            account();
-            break;
-        case 2:
-            login();
-            break;
-        case 3:
-            exit(0);
-            break;
-        default:
-            printf("Invalid choice. Please try again.\n");
-            break;
+static int read_line(const char *prompt, char *output, size_t capacity) {
+    fputs(prompt, stdout);
+    if (!fgets(output, (int)capacity, stdin)) return 0;
+    size_t length = strlen(output);
+    if (length && output[length - 1] == '\n') {
+        output[length - 1] = '\0';
+        return 1;
     }
+    int c = getchar();
+    if (c == '\n' || c == EOF) return 1;
+    while (c != '\n' && c != EOF) c = getchar();
+    output[0] = '\0';
+    puts("Input too long.");
+    return -1;
+}
+
+static Account *lookup(const char *name) {
+    for (size_t i = 0; i < count; i++)
+        if (strcmp(accounts[i].name, name) == 0) return &accounts[i];
+    return NULL;
+}
+
+static int hash_password(const char *password, const unsigned char salt[16],
+                         unsigned char hash[32]) {
+    return PKCS5_PBKDF2_HMAC(password, (int)strlen(password), salt, 16,
+                            ITERATIONS, EVP_sha256(), 32, hash);
+}
+
+static void create_account(void) {
+    char name[NAME_SIZE], password[PASS_SIZE];
+    if (count == MAX_ACCOUNTS) { puts("Demo capacity reached."); return; }
+    if (read_line("Demo alias: ", name, sizeof(name)) != 1 || !*name || lookup(name)) {
+        puts("Invalid or duplicate alias."); return;
+    }
+    if (read_line("Demo passphrase (do not reuse real passwords): ", password, sizeof(password)) != 1
+        || strlen(password) < 12) {
+        puts("Use a synthetic passphrase of at least 12 characters.");
+        OPENSSL_cleanse(password, sizeof(password)); return;
+    }
+    Account *account = &accounts[count];
+    if (RAND_bytes(account->salt, sizeof(account->salt)) != 1 ||
+        hash_password(password, account->salt, account->hash) != 1) {
+        puts("Unable to create demo account.");
+        OPENSSL_cleanse(password, sizeof(password)); return;
+    }
+    OPENSSL_cleanse(password, sizeof(password));
+    memcpy(account->name, name, strlen(name) + 1);
+    account->balance = START_CENTS;
+    count++;
+    puts("Demo account created with 100000 simulated cents.");
+}
+
+static Account *login(void) {
+    static unsigned failed_attempts = 0;
+    if (failed_attempts >= 5) { puts("Demo login paused until restart."); return NULL; }
+    char name[NAME_SIZE], password[PASS_SIZE];
+    unsigned char hash[32], dummy_salt[16] = {0};
+    if (read_line("Alias: ", name, sizeof(name)) != 1) return NULL;
+    if (read_line("Passphrase: ", password, sizeof(password)) != 1) {
+        OPENSSL_cleanse(password, sizeof(password)); return NULL;
+    }
+    Account *account = lookup(name);
+    int ok = hash_password(password, account ? account->salt : dummy_salt, hash);
+    OPENSSL_cleanse(password, sizeof(password));
+    int valid = ok == 1 && account && CRYPTO_memcmp(hash, account->hash, sizeof(hash)) == 0;
+    OPENSSL_cleanse(hash, sizeof(hash));
+    if (!valid) { failed_attempts++; puts("Invalid credentials."); return NULL; }
+    failed_attempts = 0;
+    return account;
+}
+
+static int parse_amount(const char *input, int64_t *amount) {
+    if (!*input) return 0;
+    for (const char *p = input; *p; p++) if (*p < '0' || *p > '9') return 0;
+    errno = 0;
+    char *end;
+    intmax_t parsed = strtoimax(input, &end, 10);
+    if (errno || *end || parsed <= 0 || parsed > MAX_CENTS) return 0;
+    *amount = (int64_t)parsed;
+    return 1;
+}
+
+static void transfer(Account *sender) {
+    char name[NAME_SIZE], raw[64];
+    int64_t amount;
+    if (read_line("Recipient alias: ", name, sizeof(name)) != 1 ||
+        read_line("Amount in simulated cents: ", raw, sizeof(raw)) != 1) return;
+    Account *recipient = lookup(name);
+    if (!recipient || recipient == sender || !parse_amount(raw, &amount) ||
+        amount > sender->balance || recipient->balance > MAX_CENTS - amount) {
+        puts("Transfer rejected."); return;
+    }
+    sender->balance -= amount;
+    recipient->balance += amount;
+    puts("Simulated transfer completed.");
+}
+
+int main(void) {
+    puts("CLASSROOM BANK SIMULATION. No real money or personal information. Data disappears on exit.");
+    char choice[16];
+    Account *session = NULL;
+    for (;;) {
+        if (!session) {
+            int result = read_line("1 Create demo account | 2 Login | 3 Exit > ", choice, sizeof(choice));
+            if (!result) break;
+            if (result < 0) continue;
+            if (!strcmp(choice, "1")) create_account();
+            else if (!strcmp(choice, "2")) session = login();
+            else if (!strcmp(choice, "3")) break;
+        } else {
+            int result = read_line("1 Balance | 2 Transfer | 3 Logout | 4 Exit > ", choice, sizeof(choice));
+            if (!result) break;
+            if (result < 0) continue;
+            if (!strcmp(choice, "1")) printf("Simulated balance: %" PRId64 " cents\n", session->balance);
+            else if (!strcmp(choice, "2")) transfer(session);
+            else if (!strcmp(choice, "3")) session = NULL;
+            else if (!strcmp(choice, "4")) break;
+        }
+    }
+    OPENSSL_cleanse(accounts, sizeof(accounts));
     return 0;
-}
-
-void account(void) {
-    char password[50];
-    FILE *fp;
-    struct pass u1;
-    struct userpass p1;
-
-    fp = fopen("username.txt", "ab");
-    if (fp == NULL) {
-        printf("Error opening file!\n");
-        return;
-    }
-
-    printf("\n\n!!!!!CREATE ACCOUNT!!!!!\n");
-
-    printf("FIRST NAME: ");
-    scanf("%s", u1.fname);
-
-    printf("LAST NAME: ");
-    scanf("%s", u1.lname);
-
-    printf("FATHER's NAME: ");
-    scanf("%s", u1.fathname);
-
-    printf("MOTHER's NAME: ");
-    scanf("%s", u1.mothname);
-
-    printf("ADDRESS: ");
-    scanf("%s", u1.address);
-
-    printf("ACCOUNT TYPE: ");
-    scanf("%s", u1.typeaccount);
-
-    printf("DATE OF BIRTH (DD MM YYYY): ");
-    scanf("%d %d %d", &u1.date, &u1.month, &u1.year);
-
-    printf("DRIVERS LICENSE NUMBER: ");
-    scanf("%s", u1.dlnum);
-
-    printf("PHONE NUMBER: ");
-    scanf("%s", u1.pnumber);
-
-    printf("USERNAME: ");
-    scanf("%s", u1.username);
-
-    printf("PASSWORD: ");
-    scanf("%s", password);
-    strcpy(p1.password, password);
-
-    fwrite(&u1, sizeof(u1), 1, fp);
-    fwrite(&p1, sizeof(p1), 1, fp);
-
-    fclose(fp);
-    accountcreated();
-}
-
-void accountcreated(void) {
-    printf("PLEASE WAIT.... YOUR DATA IS PROCESSING....\n");
-    for (int i = 0; i < 200000000; i++) {
-        i++;
-        i--;
-    }
-
-    printf("ACCOUNT CREATED SUCCESSFULLY....\n");
-    printf("Press enter to login");
-    getchar(); // Consume the newline character left by scanf
-    getchar(); // Wait for user to press enter
-    login();
-}
-
-void login(void) {
-    char username[50];
-    char password[50];
-    FILE *fp;
-    struct pass u1;
-    struct userpass p1;
-
-    fp = fopen("username.txt", "rb");
-    if (fp == NULL) {
-        printf("ERROR IN OPENING FILE\n");
-        return;
-    }
-
-    printf("ACCOUNT LOGIN\n");
-    printf("USERNAME: ");
-    scanf("%s", username);
-
-    printf("PASSWORD: ");
-    scanf("%s", password);
-
-    while (fread(&u1, sizeof(u1), 1, fp)) {
-        fread(&p1, sizeof(p1), 1, fp);
-        if (strcmp(username, u1.username) == 0 && strcmp(password, p1.password) == 0) {
-            fclose(fp);
-            display(username);
-            return;
-        }
-    }
-
-    fclose(fp);
-    printf("\n\nInvalid username or password. Please try again.\n");
-}
-
-void display(char username1[]) {
-    FILE* fp;
-    int choice;
-    struct pass u1;
-
-    fp = fopen("username.txt", "rb");
-    if (fp == NULL) {
-        printf("Error opening file!\n");
-        return;
-    }
-
-    while (fread(&u1, sizeof(u1), 1, fp)) {
-        if (strcmp(username1, u1.username) == 0) {
-            printf("\nWELCOME, %s %s\n", u1.fname, u1.lname);
-            printf("=====================================\n");
-            printf("NAME: %s %s\n", u1.fname, u1.lname);
-            printf("FATHER's NAME: %s\n", u1.fathname);
-            printf("MOTHER's NAME: %s\n", u1.mothname);
-            printf("DRIVERS LICENSE NUMBER: %s\n", u1.dlnum);
-            printf("MOBILE NUMBER: %s\n", u1.pnumber);
-            printf("DATE OF BIRTH: %d-%d-%d\n", u1.date, u1.month, u1.year);
-            printf("ADDRESS: %s\n", u1.address);
-            printf("ACCOUNT TYPE: %s\n", u1.typeaccount);
-            printf("=====================================\n");
-        }
-    }
-
-    fclose(fp);
-
-    printf("\n HOME \n");
-    printf("1....CHECK BALANCE\n");
-    printf("2....TRANSFER MONEY\n");
-    printf("3....LOG OUT\n");
-    printf("4....EXIT\n\n");
-
-    printf("ENTER YOUR CHOICE: ");
-    scanf("%d", &choice);
-
-    switch (choice) {
-        case 1:
-            checkbalance(username1);
-            break;
-        case 2:
-            transfermoney();
-            break;
-        case 3:
-            logout();
-            login();
-            break;
-        case 4:
-            exit(0);
-            break;
-        default:
-            printf("Invalid choice. Please try again.\n");
-            display(username1);
-            break;
-    }
-}
-
-void transfermoney(void) {
-    int i, j;
-    FILE *fm, *fp;
-    struct pass u1;
-    struct money m1;
-    char usernamet[50];
-    char usernamep[50];
-
-    fp = fopen("username.txt", "rb");
-    if (fp == NULL) {
-        printf("Error opening file!\n");
-        return;
-    }
-
-    fm = fopen("mon.txt", "ab");
-    if (fm == NULL) {
-        printf("Error opening file!\n");
-        fclose(fp);
-        return;
-    }
-
-    printf("---- TRANSFER MONEY ----\n");
-
-    printf("FROM (your username): ");
-    scanf("%s", usernamet);
-
-    printf("TO (username of person): ");
-    scanf("%s", usernamep);
-
-    while (fread(&u1, sizeof(u1), 1, fp)) {
-        if (strcmp(usernamep, u1.username) == 0) {
-            strcpy(m1.usernameto, u1.username);
-            strcpy(m1.userpersonfrom, usernamet);
-            break;
-        }
-    }
-
-    printf("ENTER THE AMOUNT TO BE TRANSFERRED: ");
-    scanf("%ld", &m1.money1);
-
-    fwrite(&m1, sizeof(m1), 1, fm);
-
-    printf("transferring amount, Please wait...\n");
-
-    for (i = 0; i < 70; i++) {
-        for (j = 0; j < 1200000; j++) {
-            j++;
-            j--;
-        }
-        printf("*");
-        fflush(stdout);
-    }
-
-    printf("\nAMOUNT SUCCESSFULLY TRANSFERRED....\n");
-
-    fclose(fp);
-    fclose(fm);
-
-    display(usernamet);
-}
-
-void checkbalance(char username2[]) {
-    FILE *fm;
-    struct money m1;
-    int i = 1, summoney = 0;
-
-    fm = fopen("mon.txt", "rb");
-    if (fm == NULL) {
-        printf("Error opening file!\n");
-        return;
-    }
-
-    printf("==== BALANCE DASHBOARD ====\n");
-    printf("S no.\tTRANSACTION ID\tAMOUNT\n");
-
-    while (fread(&m1, sizeof(m1), 1, fm)) {
-        if (strcmp(username2, m1.usernameto) == 0) {
-            printf("%d\t%s\t%ld\n", i, m1.userpersonfrom, m1.money1);
-            i++;
-            summoney += m1.money1;
-        }
-    }
-
-    printf("TOTAL AMOUNT: %d\n", summoney);
-
-    fclose(fm);
-    display(username2    );
-}
-
-void logout(void) {
-    int i, j;
-    printf("please wait, logging out");
-
-    for (i = 0; i < 10; i++) {
-        for (j = 0; j < 25000000; j++) {
-            i++;
-            i--;
-        }
-        printf(".");
-        fflush(stdout);
-    }
-
-    printf("\nSign out successfully..\n");
-    printf("Press enter to continue..");
-
-    getchar(); // Consume the newline character left by previous input
-    getchar(); // Wait for user to press enter
 }
